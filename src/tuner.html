@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trumpet pitch tester</title>
+<style>
+  :root{--bg:#0f1b29;--panel:#172a3d;--line:#2a4259;--text:#eef2f6;--mute:#8da1b5;--brass:#e0ad4f}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);
+       font-family:"Segoe UI",system-ui,-apple-system,sans-serif;padding:16px}
+  main{width:min(100%,520px);background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:28px 24px;text-align:center}
+  h1{font-family:"Iowan Old Style","Palatino Linotype",Georgia,serif;font-weight:600;font-size:1.25rem;margin:0 0 4px}
+  .hint{color:var(--mute);font-size:.9rem;margin:0 0 20px}
+  #note{font-family:"Iowan Old Style","Palatino Linotype",Georgia,serif;font-size:6.5rem;line-height:1.1;color:var(--mute);min-height:1.15em}
+  #note.on{color:var(--brass)}
+  #sub{color:var(--mute);min-height:1.5em;margin-bottom:18px}
+  .meter{position:relative;height:14px;border-radius:7px;background:var(--bg);border:1px solid var(--line)}
+  .meter .mid{position:absolute;left:50%;top:-4px;bottom:-4px;width:2px;background:var(--line)}
+  #needle{position:absolute;top:-4px;bottom:-4px;width:6px;margin-left:-3px;left:50%;border-radius:3px;background:var(--mute)}
+  #needle.ok{background:var(--brass)}
+  .scale{display:flex;justify-content:space-between;color:var(--mute);font-size:.8rem;margin:6px 0 20px}
+  .lvl{height:6px;border-radius:3px;background:var(--bg);overflow:hidden}
+  #lvlbar{height:100%;width:0;background:var(--brass)}
+  .lbl{color:var(--mute);font-size:.8rem;margin:6px 0 22px}
+  button{font:inherit;font-weight:600;background:var(--brass);color:#1a1405;border:0;border-radius:10px;padding:12px 22px;cursor:pointer}
+  button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #fff;outline-offset:2px}
+  label{display:block;margin-top:18px;color:var(--mute);font-size:.9rem}
+  select{font:inherit;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:4px 8px;margin-left:6px}
+  #status,#delay{color:var(--mute);font-size:.85rem;margin:14px 0 0;min-height:1.2em}
+</style>
+</head>
+<body>
+<main>
+  <h1>Trumpet pitch tester</h1>
+  <p class="hint">Play a note. The page shows it as written on your Bb trumpet part.</p>
+  <div id="note">-</div>
+  <div id="sub">Waiting for sound</div>
+  <div class="meter"><div class="mid"></div><div id="needle"></div></div>
+  <div class="scale"><span>Flat</span><span>In tune</span><span>Sharp</span></div>
+  <div class="lvl"><div id="lvlbar"></div></div>
+  <div class="lbl">Volume</div>
+  <button id="go">Start microphone</button>
+  <label>Response speed
+    <select id="win">
+      <option value="auto" selected>Auto (recommended)</option>
+      <option value="fast">Fast</option>
+      <option value="balanced">Balanced</option>
+    </select>
+  </label>
+  <label><input type="checkbox" id="concert"> Show concert pitch instead of written pitch</label>
+  <p id="delay"></p>
+  <p id="status"></p>
+</main>
+<script>
+const NAMES = ['C','C♯','D','E♭','E','F','F♯','G','A♭','A','B♭','B'];
+const noteName = m => NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
+
+// YIN pitch detection. Returns frequency in Hz, or null.
+function yin(buf, sr) {
+  const half = buf.length >> 1, d = new Float32Array(half);
+  for (let t = 1; t < half; t++) {
+    let s = 0;
+    for (let i = 0; i < half; i++) { const x = buf[i] - buf[i + t]; s += x * x; }
+    d[t] = s;
+  }
+  let run = 0; d[0] = 1;
+  for (let t = 1; t < half; t++) { run += d[t]; d[t] = run ? d[t] * t / run : 1; }
+  const TH = 0.12, tMin = Math.max(2, Math.floor(sr / 1500));
+  let t = tMin;
+  for (; t < half - 1; t++) {
+    if (d[t] < TH) { while (t + 1 < half - 1 && d[t + 1] < d[t]) t++; break; }
+  }
+  if (t >= half - 1 || d[t] >= TH) return null;
+  const a = d[t - 1], b = d[t], c = d[t + 1];
+  const shift = (a - 2 * b + c) ? (a - c) / (2 * (a - 2 * b + c)) : 0;
+  return sr / (t + shift);
+}
+
+const $ = id => document.getElementById(id);
+let ctx, analyser, buf, mode = 'auto';
+let shown = null, cand = null, candCount = 0, lastGood = 0, onsetT = 0, quiet = true, waiting = false;
+
+$('win').onchange = () => { mode = $('win').value; shown = null; cand = null; };
+
+$('go').onclick = async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, latency: 0 }
+    });
+    ctx = new AudioContext({ latencyHint: 'interactive' });
+    const src = ctx.createMediaStreamSource(stream);
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0;
+    src.connect(analyser);
+    buf = new Float32Array(analyser.fftSize);
+    $('go').style.display = 'none';
+    $('status').textContent = 'Listening.';
+    loop();
+  } catch (e) {
+    $('status').textContent = 'Could not open the microphone. Allow microphone access in the browser and try again.';
+  }
+};
+
+// Skip frames where a note is still starting inside the window: they read flat and cause false notes.
+const starting = w => {
+  const h = w.length >> 1; let a = 0, b = 0;
+  for (let i = 0; i < h; i++) a += w[i] * w[i];
+  for (let i = h; i < w.length; i++) b += w[i] * w[i];
+  return b > 3 * a + 1e-9;
+};
+function detect(full, sr) {
+  const short = full.subarray(512);
+  let f = null;
+  if (mode !== 'balanced' && !starting(short)) f = yin(short, sr);
+  // Low notes need the longer window to stay steady; everything else keeps the quick one.
+  if (mode === 'balanced' || (mode === 'auto' && (!f || f < 330))) f = starting(full) ? null : yin(full, sr);
+  return f;
+}
+
+function loop() {
+  analyser.getFloatTimeDomainData(buf);
+  const full = buf.subarray(buf.length - 1024), sr = ctx.sampleRate;
+  let e = 0;
+  for (let i = 0; i < 1024; i++) e += full[i] * full[i];
+  const rms = Math.sqrt(e / 1024), now = performance.now();
+  $('lvlbar').style.width = Math.min(100, rms * 600) + '%';
+
+  const loud = rms > 0.01;
+  if (loud && quiet) { onsetT = now; waiting = true; }
+  quiet = !loud;
+
+  const f = loud ? detect(full, sr) : null;
+
+  if (f) {
+    const exact = 69 + 12 * Math.log2(f / 440), midi = Math.round(exact);
+    if (midi === shown) {
+      cand = null; candCount = 0; lastGood = now; draw(exact, midi, f);
+    } else if (midi === cand) {
+      if (++candCount >= 2 || shown === null) {
+        shown = midi; cand = null; lastGood = now; draw(exact, midi, f);
+        if (waiting) { $('delay').textContent = 'Sound to note on screen: ' + Math.round(now - onsetT) + ' ms'; waiting = false; }
+      }
+    } else { cand = midi; candCount = 1; }
+  } else if (now - lastGood > 150 && !loud) {   // short hold so staccato notes stay visible
+    shown = null; cand = null;
+    $('note').textContent = '-'; $('note').className = '';
+    $('sub').textContent = 'Waiting for sound';
+    $('needle').style.left = '50%'; $('needle').className = '';
+  }
+  requestAnimationFrame(loop);
+}
+
+function draw(exact, midi, f) {
+  const cents = (exact - midi) * 100, shownMidi = $('concert').checked ? midi : midi + 2;  // Bb trumpet: written = concert + 2
+  $('note').textContent = noteName(shownMidi); $('note').className = 'on';
+  $('sub').textContent = f.toFixed(1) + ' Hz  |  ' + (cents >= 0 ? '+' : '') + cents.toFixed(0) + ' cents';
+  $('needle').style.left = (50 + Math.max(-50, Math.min(50, cents))) + '%';
+  $('needle').className = Math.abs(cents) < 15 ? 'ok' : '';
+}
+</script>
+</body>
+</html>
